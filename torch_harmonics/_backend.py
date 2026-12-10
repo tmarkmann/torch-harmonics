@@ -92,6 +92,18 @@ def _reference_state_dtype(layer) -> torch.dtype:
     return torch.float64 if layer.dtype == torch.float64 else torch.float32
 
 
+def _create_graph_requested() -> bool:
+    """
+    Whether the backward running now must itself be differentiable.
+
+    Autograd runs a backward with grad mode on exactly under ``create_graph=True``, so a backward
+    built from kernels autograd cannot see has to switch to differentiable ops, or refuse. Eager
+    only: a compiled backward rejects ``create_graph`` by itself, and the compiled graphs keep the
+    kernel path.
+    """
+    return torch.is_grad_enabled() and not torch.compiler.is_compiling()
+
+
 class BackendS2:
     """
     One way of evaluating a layer, and the state it needs to do it.
@@ -111,6 +123,12 @@ class BackendS2:
         Python-side metadata (offset tables, padding) lives on the backend instance,
         which is created afresh for each selection.
 
+    ``variant(device)``
+        What else ``prepare`` reads besides the layer, e.g. an environment variable that picks
+        a kernel, as a hashable key; ``None`` by default. Part of the key under which identical
+        layers share their prepared state, so a layer built after such a setting changed
+        prepares its own state instead of reusing one prepared under the old setting.
+
     and whatever evaluation methods the layer calls. They read the prepared state back
     off the layer by name.
     """
@@ -124,6 +142,10 @@ class BackendS2:
     @classmethod
     def available(cls, layer: torch.nn.Module, device: torch.device) -> bool:
         raise NotImplementedError
+
+    @classmethod
+    def variant(cls, device: torch.device) -> Optional[Hashable]:
+        return None
 
     def prepare(self, layer: torch.nn.Module, device: torch.device) -> Optional[Dict[str, torch.Tensor]]:
         raise NotImplementedError
@@ -199,7 +221,7 @@ class BackendSelectionMixin:
             else:
                 # looked up, prepared and stored in one locked step, so layers selecting at once
                 # in several threads prepare the state once
-                prepared = shared_value(("backend-state", cls, layer_key, device, getattr(self, "dtype", None)), prepare)
+                prepared = shared_value(("backend-state", cls, cls.variant(device), layer_key, device, getattr(self, "dtype", None)), prepare)
             if prepared is None:
                 continue
             backend, state = prepared

@@ -79,13 +79,9 @@ whose length grows from 4 at the poles to `4 * nside` at the equator. Its
 quadrature integrates only constants exactly, so no SHT on it is exact in
 analysis. The scalar and vector SHTs accept it all the same: synthesis is exact,
 and analysis is approximate, refined by Jacobi iteration (see "SHT on HEALPix"
-below). It is also accepted by `SpectralConvS2`, `ResampleS2`,
-`GaussianRandomFieldS2`, `AttentionS2`, `NeighborhoodAttentionS2`,
-`DiscreteContinuousConvS2`, `DiscreteContinuousConvTransposeS2` and `QuadratureS2`.
-Of the distributed layers, the four distributed SHTs and `DistributedQuadratureS2`
-accept it, with the grid decomposed along latitude only: more than one azimuth
-rank is rejected (see "HEALPix" in the distributed guide). The other distributed
-layers still require a latitude-longitude grid. `HealpixGrid.from_level(k)`
+below). Every other layer accepts it as well, and so does every distributed
+layer, with the grid decomposed along latitude only: more than one azimuth rank is
+rejected (see "HEALPix" in the distributed guide). `HealpixGrid.from_level(k)`
 builds the grid with `nside = 2**k`.
 
 ## Spherical harmonic truncation
@@ -326,6 +322,80 @@ of quadrature weights are available, and they are not interchangeable:
 `grid.quad_weights` has one entry per point and sums to `4*pi`, while
 `grid.colat_weights` has one entry per ring and sums to 2.
 
+(volumetric-fields)=
+
+## Volumetric fields
+
+A field in a volume, on a ball, a shell or the space outside a sphere, is sampled on the
+same angular grid at every radius: the direct product of a radial grid and a sampling of
+the sphere. `SphericalProductGrid(angular, radial)` describes it, with any angular grid,
+HEALPix included, and a field on it has shape `(..., nr, *angular.shape)`, the radius
+directly in front of the angular axes:
+
+```python
+import torch
+
+shells = th.as_radial_grid("legendre-gauss", nr=8, r_inner=1.0, r_outer=2.0)
+grid = th.SphericalProductGrid(th.as_grid("legendre-gauss", nlat=32, nlon=64), shells)
+
+grid.shape                # (8, 32, 64)
+shells.domain             # "shell"
+```
+
+**Radial grids.** The bounds `r_inner` and `r_outer` say which domain a radial grid covers:
+a ball (`r_inner = 0`), a shell (both finite), the half-line (`r_inner = 0`,
+`r_outer = inf`) or the exterior of a sphere (`r_inner > 0`, `r_outer = inf`). Two rules
+are available, `radial_grid_types()` lists them:
+
+- `"legendre-gauss"` (`LegendreGaussRadialGrid`): Gauss nodes on a bounded domain, exact
+  for polynomials in `r` of degree `2 nr - 1`. Neither bound is a node.
+- `"geometric"` (`GeometricRadialGrid`): nodes between `r_min` and `r_max` whose distances
+  from the inner boundary, `r - r_inner`, are in geometric progression, so they crowd
+  towards it; for unbounded domains: a few dozen nodes cover several decades. It integrates only over `[r_min, r_max]`, so these should span
+  the radii the field lives on.
+
+The radial rules have a registry of their own: `as_radial_grid("legendre-gauss", ...)` is
+the radial rule, `as_grid("legendre-gauss", ...)` the angular grid.
+
+**Layers.** Every layer on the sphere accepts a product grid in place of its angular grid
+and acts on each shell alike, with the radius as one more batch axis: an SHT transforms
+every shell, a DISCO convolution or an attention layer applies the same weights on every
+shell. A layer with an input and an output grid needs both on the same radial grid, and
+refuses otherwise, since it cannot change the radial sampling. The only layer that
+rejects a product grid is `GaussianRandomFieldS2`.
+
+```python
+x = torch.randn(4, 3, *grid.shape)               # (batch, channels, nr, nlat, nlon)
+
+th.RealSHT(grid)(x).shape                         # (4, 3, 8, 32, 32): every shell transformed
+conv = th.DiscreteContinuousConvS2(grid, grid, in_channels=3, out_channels=5, kernel_shape=3)
+conv(x).shape                                     # (4, 5, 8, 32, 64)
+```
+
+A vector field on a product grid has its component axis in front of the radius,
+`(..., 2, nr, *angular.shape)`. Coupling the shells, a radial derivative or a radial
+transform for instance, is up to the model: the layers on the sphere never mix radii. The
+radial Poisson solver of the examples, `torch_harmonics.examples.RadialPoissonSolver`, and
+its tutorial `poisson_equation.ipynb` show one way.
+
+**Integrals.** `QuadratureS2` on a product grid integrates every shell over the sphere and
+returns one value per radius, `(..., nr)`. `QuadratureVolume` integrates over the volume,
+with the weights `grid.quad_weights`, which are the radial weights times `r**2` times the
+angular weights:
+
+```python
+th.QuadratureS2(grid)(x).shape                    # (4, 3, 8): one integral per shell
+th.QuadratureVolume(grid)(torch.ones(grid.shape, dtype=torch.float64))   # 4/3 pi (2^3 - 1^3)
+```
+
+**Distributed.** The distributed layers accept product grids as well. The process grid
+splits the angular axes only: every rank holds all shells of its angular tile, and
+`DistributedQuadratureVolume` sums the shells locally before the reduction across ranks.
+
+A product grid round-trips through `to_dict()` and `SphericalProductGrid.from_dict()`, which
+nest the two factors' own representations, so it can be stored in a config like any other
+grid (see below).
+
 ## Spatial and spectral domains
 
 A spatial grid describes physical sample locations and quadrature weights. A
@@ -351,10 +421,6 @@ to the spatial grid. The `.grid` attribute is the spatial descriptor in both
 directions; `grid_in` and `grid_out` identify the
 actual input and output domains:
 
-For a `SphericalProductGrid`, these descriptors describe the angular domains.
-The radial shells remain a separate axis in the field and are available on the
-layer through `.radial`.
-
 ```python
 grid = th.as_grid("legendre-gauss", nlat=128, nlon=256)
 sht = th.RealSHT(grid, lmax=85, mmax=43, lmmax=43)
@@ -363,6 +429,10 @@ isht = th.InverseRealSHT(grid, lmax=85, mmax=43, lmmax=43)
 assert sht.grid_out == isht.grid_in
 assert sht.grid_in == isht.grid_out
 ```
+
+For a `SphericalProductGrid`, these descriptors describe the angular domains.
+The radial shells remain a separate axis in the field and are available on the
+layer through `.radial`.
 
 ## Mapping between grids
 
@@ -386,27 +456,8 @@ an azimuth group of more than one rank is rejected.
 
 Before v1.0.0, layers took a resolution and a grid name. They now take a
 descriptor, usually as the first argument, and calling them the old way raises a
-`TypeError` that shows the replacement.
-
-| before v1.0.0                                                                                         | now                                                                      |
-| ----------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| `RealSHT(nlat, nlon, grid="legendre-gauss")`                                                          | `RealSHT(th.as_grid("legendre-gauss", nlat=nlat, nlon=nlon))`            |
-| `QuadratureS2((nlat, nlon), grid="equiangular")`                                                      | `QuadratureS2(th.as_grid("equiangular", nlat=nlat, nlon=nlon))`          |
-| `ResampleS2(nlat_in, nlon_in, nlat_out, nlon_out, grid_in=..., grid_out=...)`                         | `ResampleS2(grid_in, grid_out)`                                          |
-| `DiscreteContinuousConvS2(c_in, c_out, in_shape, out_shape, kernel_shape, grid_in=..., grid_out=...)` | `DiscreteContinuousConvS2(grid_in, grid_out, c_in, c_out, kernel_shape)` |
-| `NeighborhoodAttentionS2(c_in, in_shape, out_shape, grid_in=..., grid_out=...)`                       | `NeighborhoodAttentionS2(grid_in, grid_out, c_in)`                       |
-| `GaussianRandomFieldS2(nlat, grid=...)` (with `nlon = 2 * nlat`)                                      | `GaussianRandomFieldS2(th.as_grid(..., nlat=nlat, nlon=2 * nlat))`       |
-
-The same pattern applies to the other layers and to their distributed versions.
-Other changes to look out for:
-
-- The grid name `"equiangular-trapezoidal"` is now `"trapezoidal"`.
-- The default `theta_cutoff` of the DISCO convolutions and neighborhood attention
-  is now one node spacing of the grid, `grid.max_node_spacing`, rather than
-  `pi / (nlat - 1)`. The two agree on an equiangular grid with
-  `nlon = 2 * (nlat - 1)` or more; elsewhere a warning tells you the default
-  changed. Pass `theta_cutoff` explicitly to keep the old value, or use
-  `th.truncate_support(grid)` to see the new one.
+`TypeError` that shows the replacement. The {doc}`migration guide <../migration>`
+lists the new calls, and the other changes to check when moving from 0.9.
 
 ## Storing a grid in a config
 

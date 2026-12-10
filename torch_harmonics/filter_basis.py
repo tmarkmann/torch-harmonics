@@ -29,10 +29,14 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""Filter bases for DISCO convolutions.
+
+The :class:`FilterBasis` interface and the piecewise-linear, harmonic, Zernike and
+Fourier--Bessel bases on the disk, created by :func:`get_filter_basis`.
+"""
+
 import abc
-import functools
 import math
-import warnings
 from typing import Optional, Tuple, Union
 
 # numpy is always available as a transitive dependency of torch
@@ -55,26 +59,6 @@ except ImportError:
 
 def _circle_dist(x1: torch.Tensor, x2: torch.Tensor):
     return torch.minimum(torch.abs(x1 - x2), torch.abs(2 * math.pi - torch.abs(x1 - x2)))
-
-
-# 170! is the largest factorial in float64; the last entry stands for everything out of range
-_FACTORIALS = torch.tensor([float(math.factorial(n)) for n in range(171)] + [math.inf], dtype=torch.float64, device="cpu")
-
-
-@functools.lru_cache(maxsize=None)
-def _factorial_table(device: torch.device, dtype: torch.dtype):
-    # one copy per device and dtype: the table is read-only and the sum below asks for it often
-    return _FACTORIALS.to(device=device, dtype=dtype)
-
-
-def _factorial(x: torch.Tensor, dtype: torch.dtype):
-    # a table rather than exp(lgamma(x + 1)): lgamma promotes an integer tensor to float32, and
-    # even in float64 its rounding errors are amplified by the alternating Zernike sum.
-    # The arithmetic is at least float32: float16 overflows at 9!, which would turn 9! / 9! into inf / inf.
-    # Negative arguments are +inf, as they are for the gamma function
-    table = _factorial_table(x.device, torch.promote_types(dtype, torch.float32))
-    index = torch.where(x < 0, table.numel() - 1, x).clamp(max=table.numel() - 1)
-    return table[index]
 
 
 class FilterBasis(metaclass=abc.ABCMeta):
@@ -124,6 +108,7 @@ class FilterBasis(metaclass=abc.ABCMeta):
     @property
     @abc.abstractmethod
     def kernel_size(self):
+        """Number of basis functions, the length of the kernel axis of :meth:`compute_support_vals`."""
 
         raise NotImplementedError
 
@@ -138,6 +123,26 @@ class FilterBasis(metaclass=abc.ABCMeta):
 
     @abc.abstractmethod
     def compute_support_vals(self, r: torch.Tensor, phi: torch.Tensor, r_cutoff: float):
+        """
+        Return the nonzero basis values at the given polar coordinates on the disk.
+
+        Parameters
+        ----------
+        r : torch.Tensor
+            Radial distances from the disk center, a 2D tensor of positions.
+        phi : torch.Tensor
+            Azimuthal angles in radians, same shape as ``r``.
+        r_cutoff : float
+            Radius of the disk; positions with ``r > r_cutoff`` are outside the support.
+
+        Returns
+        -------
+        iidx : torch.Tensor
+            ``int64``, shape ``(nnz, 3)``, columns ``(kernel_idx, row, col)``, with
+            ``kernel_idx < kernel_size`` and ``(row, col)`` indexing ``r``.
+        vals : torch.Tensor
+            Basis values, shape ``(nnz,)``, in the dtype of ``r``.
+        """
 
         raise NotImplementedError
 
@@ -223,20 +228,33 @@ def get_filter_basis(kernel_shape: Union[int, Tuple[int], Tuple[int, int]], basi
     elif basis_type == "fourier-bessel":
         return FourierBesselFilterBasis(kernel_shape=kernel_shape)
     elif basis_type == "morlet":
-        warnings.warn(
-            "The 'morlet' basis type is deprecated and will be removed in a future release. "
-            "Use 'harmonic' instead. The 'morlet' alias disables L2 normalization of the basis "
-            "functions for backwards compatibility.",
-            DeprecationWarning,
-            stacklevel=2,
+        raise ValueError(
+            "basis_type='morlet' was removed in v1.0.0; use 'harmonic', its L2-normalized form. The unnormalized basis "
+            "'morlet' gave is HarmonicFilterBasis(kernel_shape, normalize=False), which the layers do not take."
         )
-        return HarmonicFilterBasis(kernel_shape=kernel_shape, normalize=False)
     else:
         raise ValueError(f"Unknown basis_type {basis_type}")
 
 
 class PiecewiseLinearFilterBasis(FilterBasis):
-    """Tensor-product basis on a disk constructed from piecewise linear basis functions."""
+    """
+    Tensor-product basis on a disk constructed from piecewise linear basis functions.
+
+    Hat functions in radius, times hat functions in azimuth when ``n_angular > 1``.
+
+    Parameters
+    ----------
+    kernel_shape : int or tuple of int
+        ``(n_radial, n_angular)``; an int or a 1-tuple sets ``n_radial`` with
+        ``n_angular = 1``, an isotropic basis of radial hats. An odd ``n_radial`` places a
+        single isotropic function at the center. The basis has
+        ``(n_radial // 2) * n_angular + n_radial % 2`` functions.
+
+    Raises
+    ------
+    ValueError
+        If ``kernel_shape`` is not an int or a sequence of length 1 or 2.
+    """
 
     #: A value at or below this is a point on the edge of its hat, not inside it. Edge
     #: points get values of 1e-20..1e-16 from rounding; an interior value this small
@@ -371,8 +389,25 @@ class PiecewiseLinearFilterBasis(FilterBasis):
 
 
 class HarmonicFilterBasis(FilterBasis):
-    """Hann-windowed Fourier basis on the disk: a Hann window in radius multiplied with a tensor-product
-    sine/cosine basis in the Cartesian (x, y) coordinates on the disk."""
+    """
+    Hann-windowed Fourier basis on the disk: a Hann window in radius multiplied with a tensor-product
+    sine/cosine basis in the Cartesian (x, y) coordinates on the disk.
+
+    Parameters
+    ----------
+    kernel_shape : int or tuple of int
+        ``(n_y, n_x)``, the number of cosine/sine functions along the Cartesian :math:`y` and
+        :math:`x` axes, of frequencies ``ceil(i / 2)``; an int sets both. The basis has
+        ``n_y * n_x`` functions.
+    normalize : bool, optional
+        Whether to divide each basis function by its L2 norm on the disk, by default ``True``.
+        The ``"morlet"`` basis type, removed in v1.0.0, was this basis with ``normalize=False``.
+
+    Raises
+    ------
+    ValueError
+        If ``kernel_shape`` is not an int or a sequence of length 2.
+    """
 
     def __init__(
         self,
@@ -451,7 +486,23 @@ class HarmonicFilterBasis(FilterBasis):
 
 
 class ZernikeFilterBasis(FilterBasis):
-    """Zernike polynomials which are defined on the disk. See https://en.wikipedia.org/wiki/Zernike_polynomials"""
+    """
+    Zernike polynomials which are defined on the disk. See https://en.wikipedia.org/wiki/Zernike_polynomials
+
+    The basis functions are L2-normalized on the disk.
+
+    Parameters
+    ----------
+    kernel_shape : int or tuple of int
+        ``n_max``, the number of radial degrees :math:`n = 0, \\dots, n_{max} - 1`; a tuple or
+        list contributes only its first entry. The basis has ``n_max * (n_max + 1) // 2``
+        functions.
+
+    Raises
+    ------
+    ValueError
+        If ``kernel_shape`` (or its first entry) is not an int.
+    """
 
     def __init__(
         self,
@@ -480,33 +531,39 @@ class ZernikeFilterBasis(FilterBasis):
         return mask
 
     def zernikeradial(self, r: torch.Tensor, n: torch.Tensor, m: torch.Tensor):
-
-        out = torch.zeros_like(r)
+        """Evaluate the radial polynomials for nonnegative orders on the unit disk."""
         if r.numel() == 0:
-            return out
+            return torch.zeros_like(r)
 
-        # R_n^m depends on the (n, m) pair only, and a basis has just kernel_size of them. So the
-        # coefficients are computed once per distinct pair and gathered per point; computing the
-        # factorials for every point made them the bulk of the DISCO filter setup
-        # n and m may be a single pair for all of r, so broadcast them to its shape first
-        n, m = n.expand(r.shape), m.expand(r.shape)
-        stride = int(m.max().item()) + 1
-        pairs, inverse = torch.unique((n * stride + m).reshape(-1), return_inverse=True)
-        pair_n, pair_m = pairs // stride, pairs % stride
-        bound = (pair_n - pair_m) // 2 + 1
-        inverse = inverse.reshape(r.shape)
+        dtype = r.dtype
+        r = r.to(torch.promote_types(dtype, torch.float32))
+        m = m.expand(r.shape)
+        offsets = n.expand(r.shape) - m
+        steps = offsets // 2
 
-        for k in range(int(bound.max().item())):
+        # R_{m+2k}^m(r) = r^m P_k^(0,m)(2r^2 - 1). Carry the factor r^m through
+        # the recurrence so the intermediate values stay in the radial polynomial's scale.
+        one_minus_r2 = (1.0 - r) * (1.0 + r)
+        previous = r**m
+        current = previous * (1.0 - (m + 2) * one_minus_r2)
+        out = torch.where(steps == 0, previous, current)
 
-            coefficient = (
-                (-1) ** k
-                * _factorial(pair_n - k, r.dtype)
-                / (math.factorial(k) * _factorial((pair_n + pair_m) // 2 - k, r.dtype) * _factorial((pair_n - pair_m) // 2 - k, r.dtype))
-            )
-            inc = coefficient[inverse] * r ** (n - 2 * k)
-            out += torch.where((k < bound)[inverse], inc, 0.0)
+        # The Jacobi coefficients depend on k and m only, so compute them once
+        # per order. See https://dlmf.nist.gov/18.9.E2 with alpha=0 and beta=m.
+        orders, inverse = torch.unique(m, return_inverse=True)
+        orders = orders.to(r.dtype)
+        for k in range(1, int(steps.max().item())):
+            t = 2 * k + orders
+            denom = (k + 1) * (k + orders + 1)
+            twice_a = (t + 1) * (t + 2) / denom
+            c = k * (k + orders) * (t + 2) / (denom * t)
 
-        return out
+            # At r=1 the recurrence preserves R=1 exactly since A+B=1+C.
+            next_radial = current + c[inverse] * (current - previous) - twice_a[inverse] * one_minus_r2 * current
+            out = torch.where(steps == k + 1, next_radial, out)
+            previous, current = current, next_radial
+
+        return torch.where((offsets >= 0) & (offsets % 2 == 0), out, 0.0).to(dtype)
 
     def zernikepoly(self, r: torch.Tensor, phi: torch.Tensor, n: torch.Tensor, l: torch.Tensor):
 

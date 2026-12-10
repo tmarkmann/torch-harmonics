@@ -41,7 +41,7 @@ import numpy as np
 import torch
 from parameterized import parameterized, parameterized_class
 from scipy.special import gammaln, lpmv
-from testutils import compare_tensors, float64_buffers, move_as_to_mps, range_atol, requires_torch_compile, set_seed
+from testutils import compare_tensors, float64_buffers, make_grid, move_as_to_mps, range_atol, requires_torch_compile, set_seed
 from torch.autograd import gradcheck
 
 import torch_harmonics as th
@@ -205,6 +205,11 @@ _COMPILE_CASES = [
 ]
 
 
+def _torch_release():
+    """(major, minor) of the installed PyTorch; pre-release and local tags such as 2.13.0a0+nv26.06 count as their release."""
+    return tuple(int(part) for part in torch.__version__.split("+")[0].split(".")[:2])
+
+
 def _check_compile(test, nlat, nlon, grid, lmax, dtype, vector, verbose=False, **kwargs):
     """Compile the round trip as one graph, forward and backward, and compare it to eager."""
     set_seed(333)
@@ -334,6 +339,33 @@ def _check_gram(test, nlat, grid, norm, vector, verbose=False):
 class TestSphericalHarmonicTransform(unittest.TestCase):
     """Test the spherical harmonic transform (CPU/CUDA if available)."""
 
+    @parameterized.expand(
+        [
+            ["legendre-gauss", (8, 16), False],
+            ["legendre-gauss", (8, 16), True],
+            ["healpix", (4,), False],
+            ["healpix", (4,), True],
+        ],
+        skip_on_empty=True,
+    )
+    def test_sht_jvp(self, grid_type, shape, vector, verbose=False):
+        """The analysis of a perturbation equals the JVP of the SHT."""
+        set_seed(333)
+        grid = make_grid(grid_type, shape)
+        if vector:
+            transform = th.RealVectorSHT(grid).to(self.device)
+            field_shape = (2, 2, *grid.shape)
+        else:
+            transform = th.RealSHT(grid).to(self.device)
+            field_shape = (2, *grid.shape)
+        x = torch.randn(field_shape, device=self.device, dtype=torch.float64)
+        direction = torch.randn_like(x)
+
+        primal, tangent = torch.func.jvp(transform, (x,), (direction,))
+
+        self.assertTrue(compare_tensors("SHT primal", primal, transform(x), atol=1e-13, rtol=0.0, verbose=verbose))
+        self.assertTrue(compare_tensors("SHT tangent", tangent, transform(direction), atol=1e-13, rtol=0.0, verbose=verbose))
+
     @parameterized.expand(_SCIPY_CASES, skip_on_empty=True)
     def test_scipy_harmonics(self, grid, extended, nlat, vector, l, m, component, norm, csphase, verbose=False):
         """Analysis and synthesis agree with harmonics, gradients and curls evaluated by SciPy.
@@ -371,6 +403,34 @@ class TestSphericalHarmonicTransform(unittest.TestCase):
         equiangular and Fejer-1 grids beyond their native band.
         """
         _check_coefficient_recovery(self, nlat, grid, extended, mmax, lmmax, norm, dtype, vector=False, verbose=verbose)
+
+    @parameterized.expand([(False,), (True,)])
+    def test_nyquist_order_on_shared_longitudes(self, vector):
+        coarse = th.LegendreGaussGrid(8, 8)
+        fine = th.LegendreGaussGrid(8, 16)
+        inverse_cls = th.InverseRealVectorSHT if vector else th.InverseRealSHT
+        coeffs = torch.zeros((2, 5, 5) if vector else (5, 5), dtype=torch.complex128, device=self.device)
+        if vector:
+            coeffs[0, 4, 4] = 1.0 + 0.5j
+        else:
+            coeffs[4, 4] = 1.0
+
+        expected = inverse_cls(fine, lmax=5, mmax=5).to(self.device)(coeffs)[..., ::2]
+        with self.subTest(direction="synthesis"):
+            actual = inverse_cls(coarse, lmax=5, mmax=5).to(self.device)(coeffs)
+            self.assertTrue(compare_tensors("Nyquist synthesis", actual, expected, atol=1e-13, rtol=1e-13))
+
+        with self.subTest(direction="analysis"):
+            analysis_cls = th.RealVectorSHT if vector else th.RealSHT
+            expected_coeffs = coeffs
+            if vector:
+                # Compare to the fine-grid analysis of the cosine wave in each component.
+                # The coarse samples contain no information about the sine wave.
+                cosine = torch.cos(4 * fine.lons()).to(self.device)
+                fine_field = expected[..., :1] * cosine
+                expected_coeffs = analysis_cls(fine, lmax=5, mmax=5).to(self.device)(fine_field)
+            actual = analysis_cls(coarse, lmax=5, mmax=5).to(self.device)(expected.contiguous())
+            self.assertTrue(compare_tensors("Nyquist analysis", actual, expected_coeffs, atol=1e-13, rtol=1e-13))
 
     @parameterized.expand([[shape, vector] for shape in _TRUNCATION_SHAPES for vector in (False, True)], skip_on_empty=True)
     def test_truncation_is_a_mask(self, shape, vector, verbose=False):
@@ -581,6 +641,120 @@ class TestSphericalHarmonicTransform(unittest.TestCase):
         _check_compile(self, nlat, nlon, grid, lmax, dtype, vector=False, verbose=verbose)
 
 
+#: ULP budget, of max|ref| in the low-precision dtype, of a transform in float16/bfloat16
+#: against the same transform in float32. Each output entry is one contraction over latitudes
+#: (forward) or degrees (inverse) of operands rounded to that dtype and accumulated in float32,
+#: so the error is about one rounding of the operands, not growing with the contraction length.
+#: Measured on GB10 and CPU: up to 1.3.
+_LOW_PRECISION_ULPS = 3.0
+
+_LOW_PRECISION_CASES = [
+    # grid, shape, vector, dtype, autocast
+    [grid, shape, vector, dtype, autocast]
+    for grid, shape in (("legendre-gauss", (8, 16)), ("equiangular", (9, 16)), ("healpix", (4,)))
+    for vector in (False, True)
+    for dtype in (torch.bfloat16, torch.float16)
+    for autocast in (True, False)
+]
+
+
+@parameterized_class(("device"), _devices)
+class TestLowPrecisionTransforms(unittest.TestCase):
+    """
+    The SHTs in bfloat16 and float16, under autocast or with low-precision inputs, against float32.
+
+    bfloat16 has no complex counterpart and torch.fft takes no bfloat16 input, so its FFTs run in
+    float32 and its coefficients are complex64; the Legendre contractions run in bfloat16.
+    float16 runs throughout in float16, coefficients complex32, on CUDA only, except for the
+    FFTs on HEALPix, whose ring lengths cuFFT does not take in float16: those run in float32.
+    """
+
+    @parameterized.expand(_LOW_PRECISION_CASES, skip_on_empty=True)
+    def test_matches_float32(self, grid_type, shape, vector, dtype, autocast, verbose=False):
+        """Output and input gradient of the forward and inverse transforms, each to a few ULPs of the low-precision dtype."""
+        if dtype == torch.float16 and self.device.type != "cuda":
+            raise unittest.SkipTest("float16 FFTs run on CUDA only")
+        set_seed(333)
+        grid = make_grid(grid_type, shape)
+        forward, inverse = _transforms(grid, None, None, vector)
+        forward, inverse = forward.to(self.device), inverse.to(self.device)
+        lead = (2, 2) if vector else (2,)
+        coeffs = torch.randn(*lead, forward.lmax, forward.mmax, dtype=torch.complex64, device=self.device)
+        field = inverse(coeffs).detach()
+        complex_low = torch.complex32 if dtype == torch.float16 else torch.complex64
+
+        failed = []
+        for name, layer, x in (("forward", forward, field), ("inverse", inverse, coeffs)):
+            proj = torch.randn_like(layer(x))
+            ref_in = x.clone().requires_grad_()
+            ref = layer(ref_in)
+            torch.view_as_real(ref).mul(torch.view_as_real(proj)).sum().backward() if ref.is_complex() else (ref * proj).sum().backward()
+
+            low_in = x if autocast else x.to(dtype if not x.is_complex() else complex_low)
+            low_in = low_in.detach().requires_grad_()
+            with torch.autocast(self.device.type, dtype=dtype, enabled=autocast):
+                out = layer(low_in)
+            out_c = out.to(ref.dtype)
+            torch.view_as_real(out_c).mul(torch.view_as_real(proj)).sum().backward() if out_c.is_complex() else (out_c * proj).sum().backward()
+
+            checks = (
+                (f"{name} output", out_c, ref),
+                (f"{name} input grad", low_in.grad.to(ref_in.grad.dtype), ref_in.grad),
+            )
+            for check, a, b in checks:
+                a, b = (torch.view_as_real(a), torch.view_as_real(b)) if b.is_complex() else (a, b)
+                if not compare_tensors(check, a, b, atol=0.0, rtol=0.0, ulps=_LOW_PRECISION_ULPS, eps_dtype=dtype, verbose=verbose):
+                    failed.append(check)
+        self.assertEqual(failed, [], f"low-precision transform does not match float32 in: {', '.join(failed)}")
+
+    @parameterized.expand(
+        [
+            # grid, shape, vector, dtype, autocast
+            [grid, shape, vector, dtype, autocast]
+            for grid, shape in (("legendre-gauss", (8, 16)), ("healpix", (4,)))
+            for vector in (False, True)
+            for dtype in (torch.bfloat16, torch.float16)
+            for autocast in (True, False)
+        ],
+        skip_on_empty=True,
+    )
+    def test_contraction_runs_in_low_precision(self, grid_type, shape, vector, dtype, autocast):
+        """The forward Legendre contraction runs in the autocast dtype, or the input's, even where the FFT ran in float32."""
+        if dtype == torch.float16 and self.device.type != "cuda":
+            raise unittest.SkipTest("float16 FFTs run on CUDA only")
+        grid = make_grid(grid_type, shape)
+        forward = (th.RealVectorSHT if vector else th.RealSHT)(grid).to(self.device)
+        field = torch.randn(2, *((2,) if vector else ()), *grid.shape, device=self.device)
+        seen = []
+
+        def record(x, *args, **kwargs):
+            out = contraction(x, *args, **kwargs)
+            seen.append(out.dtype)
+            return out
+
+        contraction = th.sht._analysis_contraction
+        with mock.patch.object(th.sht, "_analysis_contraction", record):
+            with torch.autocast(self.device.type, dtype=dtype, enabled=autocast):
+                forward(field if autocast else field.to(dtype))
+        self.assertTrue(seen and all(d == dtype for d in seen), f"the contraction ran in {seen}, not {dtype}")
+
+    @parameterized.expand([["RealSHT"], ["InverseRealSHT"], ["RealVectorSHT"], ["InverseRealVectorSHT"]])
+    def test_unknown_norm_is_rejected(self, cls_name):
+        """An unknown normalization raises at construction, naming the valid ones, instead of acting as "unnorm"."""
+        with self.assertRaisesRegex(ValueError, "'ortho', 'schmidt', 'four-pi', 'unnorm'.*'backward'"):
+            getattr(th, cls_name)(make_grid("legendre-gauss", (8, 16)), norm="backward")
+        with self.assertRaisesRegex(ValueError, "'bogus'"):
+            legpoly(4, 4, torch.linspace(-1, 1, 5, dtype=torch.float64), norm="bogus")
+
+    @parameterized.expand([[grid, shape, vector] for grid, shape in (("legendre-gauss", (8, 16)), ("healpix", (2,))) for vector in (False, True)], skip_on_empty=True)
+    def test_integer_field(self, grid_type, shape, vector):
+        """An integer field is analyzed as its float32 promotion, not cast back to integers after the FFT."""
+        grid = make_grid(grid_type, shape)
+        forward = (th.RealVectorSHT if vector else th.RealSHT)(grid).to(self.device)
+        field = torch.randint(-3, 4, (2, *((2,) if vector else ()), *grid.shape), device=self.device)
+        self.assertTrue(torch.equal(forward(field), forward(field.float())))
+
+
 @parameterized_class(("device"), _devices)
 class TestSphericalHarmonicsFunctions(unittest.TestCase):
     """Test fundamental properties of the real spherical harmonic basis functions.
@@ -653,7 +827,12 @@ class TestVectorSphericalHarmonicTransform(unittest.TestCase):
         ``TestSphericalHarmonicTransform.test_compile``.  The vector transforms assemble
         their spheroidal and toroidal components separately, so they exercise a code path
         the scalar test does not reach.
+
+        Skipped on CUDA before PyTorch 2.13: there inductor miscompiles the float32 inverse
+        (wrong by ~1e7 ULPs and nondeterministic on H100 with 2.12, exact with 2.13).
         """
+        if self.device.type == "cuda" and _torch_release() < (2, 13):
+            self.skipTest("torch.compile of the vector SHTs needs PyTorch >= 2.13 on CUDA")
         _check_compile(self, nlat, nlon, grid, lmax, dtype, vector=True, verbose=verbose)
 
 
@@ -815,6 +994,8 @@ class TestSharedFoldedSHTAnalysis(unittest.TestCase):
         self.assertTrue(compare_tensors("oversized native weights", weights.to(device=self.device, dtype=dtype), analysis.weights, atol=0, rtol=0, verbose=verbose))
         x = torch.randn((2,) + grid.shape if vector else grid.shape, device=self.device, dtype=dtype, requires_grad=True)
         modes = torch.fft.rfft(x, dim=-1, norm="forward")
+        if nlon % 2 == 0 and nlon // 2 < analysis.mmax:
+            modes[..., nlon // 2] *= 0.5
         if analysis.mmax > modes.shape[-1]:
             modes = torch.nn.functional.pad(modes, (0, analysis.mmax - modes.shape[-1]))
         modes = modes[..., : analysis.mmax].transpose(-1, -2)

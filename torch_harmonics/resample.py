@@ -29,6 +29,12 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 #
 
+"""Resampling of fields between grids on the sphere.
+
+Provides :class:`ResampleS2`, bilinear (or angle-aware) interpolation between any two
+ring-structured grids, regular or HEALPix.
+"""
+
 import math
 from typing import Optional
 
@@ -60,7 +66,7 @@ def _slerp_shortest_arc(start: torch.Tensor, end: torch.Tensor, weight: torch.Te
     .. math::
 
         f(t) = f_0 + t \cdot \mathrm{wrap}_\pi(f_1 - f_0),
-        \qquad \mathrm{wrap}_\pi(\delta) \in (-\pi, \pi]
+        \qquad \mathrm{wrap}_\pi(\delta) \in [-\pi, \pi)
 
     so no trigonometry, no division, and no singularity are needed. Note the
     weights of the vector form are deliberately *not* a partition of unity --
@@ -68,10 +74,9 @@ def _slerp_shortest_arc(start: torch.Tensor, end: torch.Tensor, weight: torch.Te
     must never be applied to scalar samples directly.
 
     Because :math:`\mathrm{wrap}_\pi` is the identity whenever
-    :math:`|f_1 - f_0| \le \pi`, this agrees exactly with plain linear
-    interpolation everywhere except across a phase wrap, which is the case this
-    mode exists to handle. It is exactly shift-equivariant, reproduces both
-    endpoints, and never returns a value outside the range spanned by the arc.
+    :math:`|f_1 - f_0| < \pi`, the interpolation agrees with the linear
+    formula within this range. It is shift-equivariant, reproduces both
+    endpoints modulo :math:`2\pi`, and stays within the shorter arc.
 
     Parameters
     ----------
@@ -86,9 +91,11 @@ def _slerp_shortest_arc(start: torch.Tensor, end: torch.Tensor, weight: torch.Te
         Interpolated angles, expressed as a continuous lift from ``start``
         (i.e. not re-wrapped), so the result stays adjacent to ``start``.
     """
-    # antipodal samples (delta = +-pi) are a genuine tie: both arcs are equally
-    # short. remainder() resolves it consistently towards -pi.
-    delta = torch.remainder(end - start + math.pi, 2.0 * math.pi) - math.pi
+    # Reduce whole turns without shifting small signed differences by pi.
+    # At an antipodal tie, choose the arc of length -pi.
+    delta = torch.fmod(end - start, 2.0 * math.pi)
+    delta = torch.where(delta >= math.pi, delta - 2.0 * math.pi, delta)
+    delta = torch.where(delta < -math.pi, delta + 2.0 * math.pi, delta)
     return start + weight * delta
 
 
@@ -167,6 +174,36 @@ def _ring_taps(grid_in: GridS2, grid_out: GridS2, expand_poles: bool):
     return torch.stack([lo_left, lo_right, hi_left, hi_right]), torch.stack([w_lo, w_hi]), lat_weights
 
 
+def _interpolate_on_taps(x: torch.Tensor, grid_in: GridS2, taps: torch.Tensor, lon_weights: torch.Tensor, lat_weights: torch.Tensor, mode: str, expand_poles: bool) -> torch.Tensor:
+    """
+    Interpolate a whole flat field ``(..., npoints_in)`` onto the points the taps address.
+
+    The taps and weights are those of :func:`_ring_taps`; the result is flat, ``(..., npoints_out)``.
+    Shared by :class:`ResampleS2` and its distributed counterpart, which calls it once the input
+    field is local.
+    """
+    if expand_poles:
+        # each pole is one extra point, the mean of its adjacent ring (see _ring_taps)
+        offsets = grid_in.lon_offsets
+        north, south = x[..., offsets[0] : offsets[1]], x[..., offsets[-2] : offsets[-1]]
+        if mode == "bilinear":
+            poles = [north.mean(dim=-1, keepdim=True), south.mean(dim=-1, keepdim=True)]
+        else:
+            poles = [_circular_mean(north, keepdim=True), _circular_mean(south, keepdim=True)]
+        x = torch.cat([x, *poles], dim=-1)
+
+    # interpolate in the precision of x, along the two rings and then between them
+    lon, lat = lon_weights.to(x.dtype), lat_weights.to(x.dtype)
+    lo_left, lo_right, hi_left, hi_right = taps
+    if mode == "bilinear":
+        lerp = torch.lerp
+    else:
+        lerp = _slerp_shortest_arc
+    lower = lerp(x[..., lo_left], x[..., lo_right], lon[0])
+    upper = lerp(x[..., hi_left], x[..., hi_right], lon[1])
+    return lerp(lower, upper, lat)
+
+
 class ResampleS2(nn.Module):
     r"""
     Resampling module for signals on the 2-sphere :math:`S^2`.
@@ -197,7 +234,7 @@ class ResampleS2(nn.Module):
       .. math::
 
           f(t) = f_0 + t \cdot \mathrm{wrap}_\pi(f_1 - f_0),
-          \qquad \mathrm{wrap}_\pi(\delta) \in (-\pi, \pi]
+          \qquad \mathrm{wrap}_\pi(\delta) \in [-\pi, \pi)
 
       This is the two-dimensional closed form of slerp.  Since
       :math:`\mathrm{wrap}_\pi` is the identity whenever
@@ -215,12 +252,15 @@ class ResampleS2(nn.Module):
 
     Parameters
     ----------
-    grid_in : RegularGridS2 or HealpixGrid
-        Descriptor of the input grid; it carries the resolution as well as the
-        quadrature rule. A field on a :class:`~torch_harmonics.healpix.HealpixGrid` is flat,
-        ``(..., npix)``.
-    grid_out : RegularGridS2 or HealpixGrid
-        Descriptor of the output grid. Either side may be a regular grid or a HEALPix grid.
+    grid_in : GridS2
+        Descriptor of the input grid, any ring-structured :class:`~torch_harmonics.grid.GridS2`
+        (a regular or a HEALPix grid); it carries the resolution as well as the quadrature
+        rule. A field on a :class:`~torch_harmonics.healpix.HealpixGrid` is flat,
+        ``(..., npix)``. A :class:`~torch_harmonics.radial.SphericalProductGrid` resamples
+        every shell alike; ``grid_out`` must then be a product grid on the same radial grid.
+    grid_out : GridS2
+        Descriptor of the output grid, any :class:`~torch_harmonics.grid.GridS2`. Either side
+        may be a regular grid or a HEALPix grid.
     mode : str, optional
         Interpolation mode (``"bilinear"``, ``"bilinear-spherical"``), by default
         ``"bilinear"``.  See above for a description of each mode.
@@ -405,27 +445,8 @@ class ResampleS2(nn.Module):
         # a field on a dense grid is flattened to the ring-major layout the taps address
         lead = x.shape[: x.dim() - len(self.grid_in.shape)]
         x = x.reshape(*lead, self.grid_in.npoints)
-
-        if self.expand_poles:
-            # each pole is one extra point, the mean of its adjacent ring (see _ring_taps)
-            offsets = self.grid_in.lon_offsets
-            north, south = x[..., offsets[0] : offsets[1]], x[..., offsets[-2] : offsets[-1]]
-            if self.mode == "bilinear":
-                poles = [north.mean(dim=-1, keepdim=True), south.mean(dim=-1, keepdim=True)]
-            else:
-                poles = [_circular_mean(north, keepdim=True), _circular_mean(south, keepdim=True)]
-            x = torch.cat([x, *poles], dim=-1)
-
-        # interpolate in the precision of x, along the two rings and then between them
-        lon, lat = self.tap_lon_weights.to(x.dtype), self.tap_lat_weights.to(x.dtype)
-        lo_left, lo_right, hi_left, hi_right = self.taps
-        if self.mode == "bilinear":
-            lerp = torch.lerp
-        else:
-            lerp = _slerp_shortest_arc
-        lower = lerp(x[..., lo_left], x[..., lo_right], lon[0])
-        upper = lerp(x[..., hi_left], x[..., hi_right], lon[1])
-        return lerp(lower, upper, lat).reshape(*lead, *self.grid_out.shape)
+        x = _interpolate_on_taps(x, self.grid_in, self.taps, self.tap_lon_weights, self.tap_lat_weights, self.mode, self.expand_poles)
+        return x.reshape(*lead, *self.grid_out.shape)
 
     def forward(self, x: torch.Tensor):
         """
@@ -434,14 +455,14 @@ class ResampleS2(nn.Module):
         Parameters
         ----------
         x : torch.Tensor
-            Input signal of shape ``(..., nlat_in, nlon_in)``. Resampling acts on the
-            last two (spatial) dimensions; any leading batch/channel dimensions are
-            preserved.
+            Input signal of shape ``(..., *grid_in.shape)``: ``(..., nlat_in, nlon_in)`` on a
+            regular grid, ``(..., npix)`` on HEALPix, with the radial axis ``nr`` in front of
+            them on a product grid. Any leading batch/channel dimensions are preserved.
 
         Returns
         -------
         torch.Tensor
-            Resampled signal of shape ``(..., nlat_out, nlon_out)``.
+            Resampled signal of shape ``(..., *grid_out.shape)``, laid out alike.
         """
         check_field(x, self.grid_in, radial=self.radial)
 
